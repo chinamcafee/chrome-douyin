@@ -81,9 +81,32 @@ class DownloadManager {
   }
 
   async startDownload(downloadId, task) {
-    try {
-      const totalSize = await this.getFileSize(task.videoUrl);
-      const response = await fetch(task.videoUrl);
+    // videoUrl 可以是单个地址或候选地址数组，逐个尝试直到成功
+    const candidates = Array.isArray(task.videoUrl) ? task.videoUrl : [task.videoUrl];
+    let lastError = null;
+    for (const url of candidates) {
+      try {
+        await this.downloadFrom(url, task);
+        this.downloadQueue.delete(downloadId);
+        this.currentDownloads--;
+        task.onComplete();
+        this.processQueue();
+        return;
+      } catch (error) {
+        console.warn('该地址下载失败，尝试下一个:', url, error);
+        lastError = error;
+      }
+    }
+    console.error('下载失败:', lastError);
+    this.downloadQueue.delete(downloadId);
+    this.currentDownloads--;
+    task.onError(lastError || new Error('所有视频地址均不可用'));
+    this.processQueue();
+  }
+
+  async downloadFrom(videoUrl, task) {
+      const totalSize = await this.getFileSize(videoUrl);
+      const response = await fetch(videoUrl);
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
       const reader = response.body.getReader();
@@ -121,18 +144,6 @@ class DownloadManager {
       a.click();
       window.URL.revokeObjectURL(url);
       document.body.removeChild(a);
-
-      this.downloadQueue.delete(downloadId);
-      this.currentDownloads--;
-      task.onComplete();
-      this.processQueue();
-    } catch (error) {
-      console.error('下载失败:', error);
-      this.downloadQueue.delete(downloadId);
-      this.currentDownloads--;
-      task.onError(error);
-      this.processQueue();
-    }
   }
 
   cancelDownload(downloadId) {
@@ -203,6 +214,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const authorSignature = document.getElementById('authorSignature');
   const videoDesc = document.getElementById('videoDesc');
   const videoPlayer = document.getElementById('videoPlayer');
+  const qualityRow = document.getElementById('qualityRow');
+  const qualitySelect = document.getElementById('qualitySelect');
+  const qualityHint = document.getElementById('qualityHint');
   const playBtn = document.getElementById('playBtn');
   const downloadBtn = document.getElementById('downloadBtn');
   const videoDuration = document.getElementById('videoDuration');
@@ -216,6 +230,12 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelector('.container').insertBefore(loadingEl, videoInfo);
 
   let currentVideoUrl = '';
+  let currentVideoUrls = [];
+  let currentVideoData = null;
+  let currentQualities = [];
+  let currentFallbackUrls = [];
+  let currentQualitySuffix = '';
+  let qualitySelectToken = 0;
   let historyRecords = [];
   const MAX_HISTORY = 100;
   const historyItems = document.getElementById('historyItems');
@@ -340,6 +360,162 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  // 检测当前设备/浏览器能否解码 H.265(HEVC)。结果缓存，只测一次。
+  let hevcSupportPromise = null;
+  function detectHEVC() {
+    if (hevcSupportPromise) return hevcSupportPromise;
+    hevcSupportPromise = (async () => {
+      // 标准方式：mediaCapabilities.decodingInfo
+      try {
+        if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+          const info = await navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: {
+              contentType: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+              width: 1280,
+              height: 720,
+              bitrate: 2000000,
+              framerate: 30,
+            },
+          });
+          if (info && info.supported) return true;
+        }
+      } catch (e) { /* 忽略，走兜底判断 */ }
+      // 兜底：canPlayType
+      try {
+        const v = document.createElement('video');
+        const r =
+          v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+          v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"');
+        return r === 'probably' || r === 'maybe';
+      } catch (e) {
+        return false;
+      }
+    })();
+    return hevcSupportPromise;
+  }
+
+  // 可跨域播放的兜底预览地址（snssdk 直链）
+  function pickPlayableFallback() {
+    return currentFallbackUrls.find((u) => /snssdk\.com|aweme\/v1\/play/.test(u)) || currentFallbackUrls[0] || '';
+  }
+
+  // 挑一个可用于预览的 H.264 地址：优先同分辨率，其次最高分辨率 H.264，最后 snssdk 兜底
+  function pickH264PreviewUrl(preferP) {
+    const h264 = currentQualities.filter((q) => !q.isH265 && q.url_list && q.url_list.length);
+    if (h264.length) {
+      const same = h264.find((q) => q.p === preferP);
+      return (same || h264[0]).url_list[0]; // currentQualities 已按分辨率降序，h264[0] 即最高 H.264
+    }
+    return pickPlayableFallback();
+  }
+
+  // 预览候选队列：主地址播放失败时自动切到下一个。
+  // primaryCount 表示前若干个候选属于“所选清晰度”本身（多个 CDN 镜像），
+  // 只有降级到这些之后（真正换了画质）才提示；镜像之间切换不提示。
+  let previewCandidates = [];
+  let previewIndex = 0;
+  let previewPrimaryCount = 0;
+  function startPreview(candidates, primaryCount, note) {
+    previewCandidates = candidates.filter(Boolean);
+    previewIndex = 0;
+    previewPrimaryCount = primaryCount;
+    if (note) {
+      qualityHint.textContent = note;
+      qualityHint.style.display = 'block';
+    } else {
+      qualityHint.style.display = 'none';
+    }
+    videoPlayer.src = previewCandidates[0] || '';
+  }
+
+  videoPlayer.addEventListener('error', () => {
+    if (previewIndex < previewCandidates.length - 1) {
+      previewIndex++;
+      videoPlayer.src = previewCandidates[previewIndex];
+      // 已降到所选清晰度以外，且当前没有更具体的提示时，说明是画质回退
+      if (previewIndex >= previewPrimaryCount && qualityHint.style.display !== 'block') {
+        qualityHint.textContent = '当前清晰度暂时无法在线预览，已切换为可播放画质预览，下载仍为所选清晰度';
+        qualityHint.style.display = 'block';
+      }
+    }
+  });
+
+  // 应用某个清晰度档位：更新下载地址与预览
+  async function applyQuality(quality) {
+    if (quality && quality.url_list && quality.url_list.length) {
+      // 下载：始终使用所选档位地址，其后接兜底地址供下载失败时逐个重试
+      currentVideoUrls = [...quality.url_list, ...currentFallbackUrls];
+      currentQualitySuffix = quality.p ? `_${quality.p}p_${quality.codec}` : '';
+    } else {
+      currentVideoUrls = currentFallbackUrls.slice();
+      currentQualitySuffix = '';
+    }
+    currentVideoUrl = currentVideoUrls[0] || '';
+
+    const selectToken = ++qualitySelectToken; // 防止异步检测期间用户又切换了档位
+
+    if (quality && quality.isH265) {
+      const canHEVC = await detectHEVC();
+      if (selectToken !== qualitySelectToken) return; // 期间已切换，放弃本次
+      if (canHEVC) {
+        // 设备支持 H.265 硬解：优先播放所选 H.265 的各 CDN 镜像；全失败再降到 H.264
+        startPreview([...quality.url_list, pickH264PreviewUrl(quality.p), pickPlayableFallback()], quality.url_list.length, '');
+      } else {
+        // 无 H.265 硬解：用 H.264 画质预览，下载仍为所选 H.265
+        startPreview(
+          [pickH264PreviewUrl(quality.p), pickPlayableFallback()],
+          0,
+          '当前设备不支持 H.265 硬件解码，已用 H.264 画质预览，下载仍为所选 H.265 清晰度'
+        );
+      }
+    } else {
+      // H.264：优先播放所选清晰度的各 CDN 镜像，失败则回退（selectToken 已自增，使进行中的检测失效）
+      const primary = quality && quality.url_list ? quality.url_list : [currentVideoUrl];
+      startPreview([...primary, pickPlayableFallback()], primary.length, '');
+    }
+  }
+
+  // 渲染清晰度下拉框
+  function renderQualities(videoData) {
+    const qualities = videoData.qualities || [];
+    qualitySelect.innerHTML = '';
+    currentQualities = qualities;
+
+    if (qualities.length === 1) {
+      // 只有一档：隐藏下拉框，但仍要应用该档位（下载 + 预览）
+      qualityRow.style.display = 'none';
+      applyQuality(qualities[0]);
+      return;
+    }
+    if (qualities.length === 0) {
+      qualityRow.style.display = 'none';
+      qualityHint.style.display = 'none';
+      return;
+    }
+
+    qualities.forEach((q, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      const parts = [q.label, q.codec];
+      if (q.sizeText) parts.push(q.sizeText);
+      opt.textContent = parts.join(' · ');
+      qualitySelect.appendChild(opt);
+    });
+
+    // 默认选中 background 计算出的默认档（分辨率最高的 H.264）
+    let defaultIndex = qualities.findIndex((q) => q.gear_name === videoData.default_gear);
+    if (defaultIndex < 0) defaultIndex = 0;
+    qualitySelect.value = String(defaultIndex);
+    qualityRow.style.display = 'flex';
+    applyQuality(qualities[defaultIndex]);
+  }
+
+  qualitySelect.addEventListener('change', () => {
+    const q = currentQualities[Number(qualitySelect.value)];
+    if (q) applyQuality(q);
+  });
+
   // 显示视频信息的函数
   function displayVideoInfo(videoData) {
     const additionalData = videoData.additional_data[0];
@@ -349,11 +525,26 @@ document.addEventListener('DOMContentLoaded', () => {
     videoDesc.style.whiteSpace = 'pre-wrap';
     videoDesc.style.wordBreak = 'break-word';
     videoDesc.textContent = additionalData.desc;
-    
-    currentVideoUrl = videoData.video_url;
+
     currentVideoData = additionalData;
-    videoPlayer.src = currentVideoUrl;
-  
+    // 兜底地址：优先历史/接口给的 video_urls，其中排在所选清晰度之后的部分
+    currentFallbackUrls = videoData.video_urls && videoData.video_urls.length
+      ? videoData.video_urls
+      : (videoData.video_url ? [videoData.video_url] : []);
+
+    if (videoData.qualities && videoData.qualities.length) {
+      renderQualities(videoData);
+    } else {
+      // 兼容旧历史记录（无 qualities 字段）
+      qualityRow.style.display = 'none';
+      qualityHint.style.display = 'none';
+      currentQualities = [];
+      currentQualitySuffix = '';
+      currentVideoUrls = currentFallbackUrls.slice();
+      currentVideoUrl = videoData.video_url || currentVideoUrls[0] || '';
+      startPreview([currentVideoUrl, pickPlayableFallback()], 1, '');
+    }
+
     videoInfo.style.display = 'block';
     errorMsg.style.display = 'none';
   }
@@ -363,9 +554,9 @@ document.addEventListener('DOMContentLoaded', () => {
     return milliseconds;
   }
 
-  // 从分享文本中提取抖音链接
+  // 从分享文本中提取抖音链接（兼容 v.douyin.com 短链以及 douyin.com/video/xxx 长链）
   function extractDouyinUrl(text) {
-    const urlRegex = /https:\/\/v\.douyin\.com\/[\w-]+\/?/;
+    const urlRegex = /https?:\/\/(?:v\.douyin\.com\/[\w-]+\/?|(?:www\.)?(?:ies)?douyin\.com\/(?:share\/)?(?:video|note)\/\d+[^\s]*)/;
     const match = text.match(urlRegex);
     return match ? match[0] : null;
   }
@@ -415,16 +606,18 @@ document.addEventListener('DOMContentLoaded', () => {
         throw new Error('未找到有效的抖音链接');
       }
 
-      const apiUrl = `https://dy.xs25.cn/api/douyinjx?url=${douyinUrl}`;
-      const response = await fetch(apiUrl);
-      const data = await response.json();
-
-      if (data.code !== 200) {
-        throw new Error(data.msg || '解析失败');
+      // 由后台在隐藏标签页中打开抖音页面，截获页面自身发出的带签名接口数据
+      loadingEl.querySelector('div:last-child').textContent = '正在通过抖音页面获取视频信息（约 5-15 秒）...';
+      const resp = await chrome.runtime.sendMessage({ type: 'PARSE_DOUYIN', url: douyinUrl });
+      if (!resp) {
+        throw new Error('后台服务无响应，请在扩展管理页重新加载扩展后重试');
+      }
+      if (!resp.ok) {
+        throw new Error(resp.error || '解析失败');
       }
 
       // 显示视频信息
-      const videoData = data.data;
+      const videoData = resp.data;
       displayVideoInfo(videoData);
       await saveHistory(shareText, videoData);
       loadingEl.style.display = 'none';
@@ -501,9 +694,13 @@ document.addEventListener('DOMContentLoaded', () => {
         now.getSeconds().toString().padStart(2, '0');
       fileName = `douyin_${timestamp}`;
     }
+    // 文件名带上所选清晰度，便于区分不同档位
+    if (currentQualitySuffix) {
+      fileName += currentQualitySuffix;
+    }
 
     downloadManager.addToQueue(
-      currentVideoUrl,
+      currentVideoUrls.length ? currentVideoUrls : currentVideoUrl,
       fileName,
       (progress) => {
         downloadBtn.textContent = '下载中...';

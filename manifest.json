@@ -2,14 +2,31 @@
   "manifest_version": 3,
   "name": "抖音视频下载助手",
   "author": "duzhenxun",
-  "version": "2025.4.7",
+  "version": "2026.9.4",
   "description": "抖音视频去水印下载，支持在线预览和视频信息展示，支持历史记录, 支持复制视频信息,方便快捷，完全免费",
   "permissions": [
     "storage",
-    "clipboardRead"
+    "clipboardRead",
+    "tabs"
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.douyin.com/*", "https://www.iesdouyin.com/*"],
+      "js": ["content-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.douyin.com/*", "https://www.iesdouyin.com/*"],
+      "js": ["content-bridge.js"],
+      "run_at": "document_start"
+    }
   ],
   "action": {
     "default_popup": "popup.html",

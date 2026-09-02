@@ -382,7 +382,13 @@
       <div id="videoDesc" class="video-desc"></div>
       <div class="video-meta" style="margin-bottom: 12px;">
       </div>
-      
+
+      <div id="qualityRow" style="display: none; align-items: center; gap: 8px; margin-bottom: 12px;">
+        <label for="qualitySelect" style="font-size: 13px; color: #666; white-space: nowrap;">清晰度</label>
+        <select id="qualitySelect" style="flex: 1; padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px; font-size: 13px; background: #fff;"></select>
+      </div>
+      <div id="qualityHint" style="display: none; font-size: 12px; color: #faad14; margin: -6px 0 12px;"></div>
+
       <video id="videoPlayer" controls></video>
       
       <div class="video-actions">
