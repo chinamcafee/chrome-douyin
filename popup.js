@@ -184,6 +184,9 @@ async function checkUpdate() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('openCollections').addEventListener('click', () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL('collections.html') });
+  });
   // 显示当前版本号
   document.getElementById('currentVersion').textContent = CURRENT_VERSION;
 

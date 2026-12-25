@@ -4,6 +4,8 @@
 // 所有数据都改为由页面 JS 通过带签名（a_bogus / msToken 等）的接口拉取。
 // 直接请求接口会返回空响应，因此这里让抖音自己的页面去发请求，我们只负责截获结果。
 
+importScripts('collections-core.js');
+
 const PARSE_TIMEOUT_MS = 30000;
 // tabId -> { resolve, reject, timer }
 const pending = new Map();
@@ -100,6 +102,10 @@ function buildQualities(video) {
 }
 
 function normalize(item) {
+  // 图文的 video.play_addr 可能指向配乐/动态预览，不能作为作品视频保存。
+  if (item.aweme_type === 68 || item.images?.length) {
+    throw new Error('这是图文作品，接口中的 MP4 是配乐；请在收藏夹批量下载页保存原图');
+  }
   const video = item.video || {};
   const qualities = buildQualities(video);
 
@@ -114,9 +120,7 @@ function normalize(item) {
     fallback.push(u.replace('/playwm/', '/play/'));
   }
 
-  if (!qualities.length && !fallback.length) {
-    throw new Error(item.images ? '该内容是图集，暂不支持下载' : '未在返回数据中找到视频地址');
-  }
+  if (!qualities.length && !fallback.length) throw new Error('未在返回数据中找到视频地址');
 
   // 默认选分辨率最高的 H.264 档（兼容性最好）；没有 H.264 时退回列表首项
   const defaultQuality = qualities.find((q) => !q.isH265) || qualities[0];
@@ -143,6 +147,129 @@ function normalize(item) {
   };
 }
 
+const COLLECTION_PAGE_URL = 'https://www.douyin.com/user/self?from_tab_name=main&showSubTab=favorite_folder&showTab=favorite_collection';
+
+async function waitForTab(tabId) {
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    function finishWait(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(updated);
+      if (error) reject(error);
+      else resolve();
+    }
+    const timer = setTimeout(() => {
+      finishWait(new Error('抖音页面加载超时'));
+    }, 30000);
+    function updated(id, info) {
+      if (id !== tabId || info.status !== 'complete') return;
+      finishWait();
+    }
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === 'complete') finishWait();
+    }, finishWait);
+  });
+}
+
+// 使用同一浏览器配置中的抖音页面。旧页面尚未注入新版桥接脚本时，
+// 自动改用临时标签页；只关闭扩展自己创建的页面。
+async function withDouyinPage(work) {
+  const tabs = await chrome.tabs.query({ url: 'https://www.douyin.com/*' });
+  let tab = tabs.find((t) => t.status === 'complete' && t.url?.includes('/user/self'))
+    || tabs.find((t) => t.status === 'complete');
+  let owned = false;
+  async function createTemporaryTab() {
+    tab = await chrome.tabs.create({ url: COLLECTION_PAGE_URL, active: false });
+    owned = true;
+    await waitForTab(tab.id);
+  }
+  async function requestPage(kind, cursor, folderId) {
+    const payload = { type: 'DOUYIN_COLLECTION_FETCH', kind, cursor, folderId };
+    let result;
+    try {
+      result = await chrome.tabs.sendMessage(tab.id, payload);
+    } catch (error) {
+      if (owned) throw new Error('无法连接抖音页面，请刷新后重试');
+      await createTemporaryTab();
+      result = await chrome.tabs.sendMessage(tab.id, payload);
+    }
+    if (!result && !owned) {
+      await createTemporaryTab();
+      result = await chrome.tabs.sendMessage(tab.id, payload);
+    }
+    if (result?.data?.loginRequired) {
+      const error = new Error('请先登录抖音，再返回此页面刷新收藏夹');
+      error.loginRequired = true;
+      throw error;
+    }
+    if (!result?.ok) throw new Error(result?.error || '抖音页面未返回收藏夹数据');
+    return result.data;
+  }
+  try {
+    if (!tab) await createTemporaryTab();
+    return await work(requestPage);
+  } finally {
+    if (owned && tab?.id) chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
+async function loadCollection(kind, folderId, requestId) {
+  return withDouyinPage(async (requestPage) => {
+    const result = await CollectionsCore.collectPages(
+      (cursor) => requestPage(kind, cursor, folderId),
+      (item) => kind === 'folders' ? item.id : item.aweme_id,
+      (progress) => chrome.runtime.sendMessage({ type: 'COLLECTION_LOAD_PROGRESS', requestId, kind, ...progress }).catch(() => {})
+    );
+    if (kind === 'folders') return result;
+    return {
+      total: result.total,
+      items: result.items.map((item) => {
+        const isImagePost = item.aweme_type === 68 || Boolean(item.images?.length);
+        const entry = {
+          id: String(item.aweme_id),
+          title: item.desc || (isImagePost ? '无标题图文' : '无标题视频'),
+          author: item.author?.nickname || '',
+          mediaType: isImagePost ? '图文' : '视频',
+          urls: [],
+          images: [],
+          quality: '',
+        };
+        try {
+          const httpsUrls = (urls) => [...new Set(urls || [])].filter((url) => {
+            try { return new URL(url).protocol === 'https:'; } catch (_) { return false; }
+          });
+          if (isImagePost) {
+            // 图文的 video.play_addr 是配乐/预览，不进入视频地址和 MP4 去重流程。
+            entry.images = (item.images || []).map((image) => ({
+              width: Number(image.width) || 0,
+              height: Number(image.height) || 0,
+              urls: httpsUrls([
+                ...(image.watermark_free_download_url_list || []),
+                ...(image.url_list || []),
+              ]),
+            }));
+            if (!entry.images.length || entry.images.some((image) => !image.urls.length)) {
+              throw new Error('图文作品未返回完整的无水印原图地址');
+            }
+            entry.quality = `${entry.images.length} 张原图`;
+          } else {
+            const video = normalize(item);
+            entry.urls = httpsUrls(video.video_urls);
+            entry.quality = video.qualities.find((q) => q.gear_name === video.default_gear)?.label || '';
+            if (!entry.urls.length) throw new Error('没有可用的视频地址');
+          }
+        } catch (error) {
+          entry.unavailable = error.message || String(error);
+        }
+        return entry;
+      }),
+    };
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return;
 
@@ -157,6 +284,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     })();
     return true; // 异步响应
+  }
+
+  if (msg.type === 'DOUYIN_COLLECTIONS') {
+    (async () => {
+      try {
+        const kind = msg.kind === 'folders' ? 'folders' : 'videos';
+        if (kind === 'videos' && !/^\d{10,20}$/.test(String(msg.folderId))) {
+          throw new Error('收藏夹 ID 无效');
+        }
+        const data = await loadCollection(kind, msg.folderId, msg.requestId);
+        sendResponse({ ok: true, data });
+      } catch (error) {
+        sendResponse({ ok: false, error: error.message || String(error), loginRequired: Boolean(error.loginRequired) });
+      }
+    })();
+    return true;
   }
 
   if (msg.type === 'DOUYIN_DETAIL_CAPTURED' && sender.tab && pending.has(sender.tab.id)) {

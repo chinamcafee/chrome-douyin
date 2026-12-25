@@ -4,6 +4,9 @@
   <meta charset="UTF-8">
   <title>抖音视频下载助手</title>
   <style>
+    .feature-tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .feature-tabs button { flex: 1; background: #f4f4f4; color: #444; font-weight: 600; }
+    .feature-tabs button.active { background: #ff4d4f; color: #fff; }
     body {
       width: 500px;
       padding: 16px;
@@ -358,6 +361,10 @@
   </div>
 
   <div class="container">
+    <div class="feature-tabs" role="tablist" aria-label="功能">
+      <button type="button" class="active" role="tab" aria-selected="true">分享链接下载</button>
+      <button type="button" id="openCollections" role="tab" aria-selected="false">收藏夹批量下载</button>
+    </div>
     <div class="page-title"><img src="images/icon128.png" alt="图标">抖音视频去水印下载</div>
     <div class="input-group">
       <textarea id="shareText" placeholder="请粘贴抖音分享文本...">7.92 R@k.cA NWm:/ 06/10 # 涨粉1000万 10分钟从抖音下载到2万个需要涨粉的用户，一晚上涨了1000多个粉丝！# 人工智能  https://v.douyin.com/9o6Kc4cY__4/ 复制此链接，打开Dou音搜索，直接观看视频！</textarea>

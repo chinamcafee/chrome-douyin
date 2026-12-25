@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>收藏夹批量下载 · 抖音视频下载助手</title>
+  <link rel="stylesheet" href="collections.css">
+</head>
+<body>
+  <main class="app-shell">
+    <header class="header">
+      <div class="brand"><img src="images/icon48.png" alt=""><div><strong>抖音视频下载助手</strong><span>收藏夹批量下载</span></div></div>
+      <nav class="tabs" aria-label="功能切换">
+        <a href="popup.html">分享链接下载</a>
+        <a href="collections.html" class="active" aria-current="page">收藏夹批量下载</a>
+      </nav>
+    </header>
+
+    <section class="intro">
+      <div><p class="eyebrow">登录帐号 · 选择收藏夹 · 仅下载差集</p><h1>把收藏夹中的视频和图文保存到指定目录</h1><p>视频按作品 ID 去重；图文按作品建立子文件夹，只补齐缺少的图片。</p></div>
+      <button id="refreshFolders" class="secondary" type="button">刷新收藏夹</button>
+    </section>
+
+    <div id="notice" class="notice" role="status" aria-live="polite">正在读取收藏夹…</div>
+    <section id="loginPanel" class="login-panel" hidden>
+      <div><strong>请先登录抖音</strong><p>在此浏览器登录抖音后，返回本页点击“刷新收藏夹”。</p></div>
+      <button id="openLogin" type="button">前往抖音登录</button>
+    </section>
+
+    <section class="panel" aria-labelledby="folderTitle">
+      <div class="panel-heading"><div><span class="step">01</span><h2 id="folderTitle">选择一个收藏夹</h2></div><span id="folderCount" class="muted"></span></div>
+      <div id="folders" class="folder-grid"><p class="muted">正在读取…</p></div>
+    </section>
+
+    <section class="panel" aria-labelledby="directoryTitle">
+      <div class="panel-heading"><div><span class="step">02</span><h2 id="directoryTitle">选择下载目录</h2></div></div>
+      <div class="directory-row"><button id="chooseDirectory" type="button">选择本地目录</button><div><strong id="directoryName">尚未选择目录</strong><p id="directoryHint">会检查该目录及其子目录中的视频和图文图片，不会上传本地文件。</p></div><button id="rescanDirectory" class="secondary" type="button" disabled>重新比对</button></div>
+    </section>
+
+    <section class="panel" aria-labelledby="videoTitle">
+      <div class="panel-heading"><div><span class="step">03</span><h2 id="videoTitle">确认要下载的作品</h2></div><div class="selection-actions"><button id="selectNew" class="text-button" type="button" disabled>勾选全部未下载</button><button id="clearSelection" class="text-button" type="button" disabled>清除勾选</button></div></div>
+      <div id="sourceGap" class="source-gap" role="status" hidden></div>
+      <div class="stats" aria-live="polite"><div><strong id="totalCount">0</strong><span>接口返回作品</span></div><div><strong id="existingCount">0</strong><span>目录已有</span></div><div><strong id="newCount">0</strong><span>可下载差集</span></div><div><strong id="selectedCount">0</strong><span>已勾选</span></div></div>
+      <div id="videos" class="video-list"><p class="empty">选择收藏夹后显示作品</p></div>
+      <div class="download-footer"><div><strong id="progressTitle">准备就绪</strong><p id="progressDetail">选好收藏夹和目录后，会先完成去重比对。</p><div class="progress-track"><div id="progressBar"></div></div></div><button id="startDownload" type="button" disabled>下载勾选的作品</button></div>
+    </section>
+  </main>
+  <script src="collections-core.js"></script>
+  <script src="collections.js"></script>
+</body>
+</html>
