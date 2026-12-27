@@ -1,12 +1,14 @@
-// 运行在抖音页面的主世界（MAIN world），在 document_start 时机劫持 fetch / XMLHttpRequest，
-// 截获页面自己发出的、带完整签名的 /aweme/v1/web/aweme/detail/ 与 iteminfo 接口响应。
-// 抓到的数据通过 postMessage 交给隔离世界的 content-bridge.js 转发给后台。
+// 运行在抖音页面的主世界（MAIN world）。安全 SDK 会为页面内的 window.fetch
+// 自动添加当前会话所需的动态签名，因此由这里代替扩展后台发起只读接口请求，
+// 再把结果通过 postMessage 交给隔离世界的 content-bridge.js 转发给后台。
 (() => {
   const MARK = '__DOUYIN_DL_HOOKED__';
   if (window[MARK]) return;
   window[MARK] = true;
 
-  const TARGET = /\/aweme\/v1\/web\/aweme\/detail\/|\/web\/api\/v2\/aweme\/iteminfo\//;
+  const DETAIL_PATH = '/aweme/v1/web/aweme/detail/';
+  const COLLECTS_PATH = '/aweme/v1/web/collects/list/';
+  const COLLECTS_VIDEO_PATH = '/aweme/v1/web/collects/video/list/';
 
   function pickDetail(json) {
     if (!json || typeof json !== 'object') return null;
@@ -15,41 +17,39 @@
     return null;
   }
 
-  function report(text) {
+  function failIfNotOk(json) {
+    if (json.status_code === 8) {
+      return { loginRequired: true, error: '抖音帐号未登录，请先登录后重试' };
+    }
+    if (json.status_code !== 0) {
+      throw new Error(json.status_msg || `抖音接口返回 ${json.status_code}`);
+    }
+    return null;
+  }
+
+  async function fetchSignedJson(path, params) {
+    let response;
     try {
-      const detail = pickDetail(JSON.parse(text));
-      if (detail) {
-        window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_DETAIL_CAPTURED', detail }, '*');
-      }
-    } catch (_) {
-      /* 非 JSON 或结构不符，忽略 */
+      response = await window.fetch(`${path}?${params}`, { credentials: 'include' });
+    } catch (error) {
+      const failure = new Error('抖音页面请求失败，请稍后重试');
+      failure.retryable = true;
+      throw failure;
+    }
+    if (!response.ok) {
+      const failure = new Error(`抖音接口 HTTP ${response.status}`);
+      failure.retryable = response.status === 403 || response.status === 429 || response.status >= 500;
+      throw failure;
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      const failure = new Error('抖音页面尚未就绪，请稍后重试');
+      failure.retryable = true;
+      throw failure;
     }
   }
 
-  // ---- fetch ----
-  const origFetch = window.fetch;
-  window.fetch = function (input, init) {
-    const url = typeof input === 'string' ? input : input && input.url;
-    const p = origFetch.apply(this, arguments);
-    if (url && TARGET.test(url)) {
-      p.then((res) => res.clone().text().then(report)).catch(() => {});
-    }
-    return p;
-  };
-
-  // ---- XMLHttpRequest ----
-  const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url) {
-    if (url && TARGET.test(String(url))) {
-      this.addEventListener('load', function () {
-        if (this.responseType === '' || this.responseType === 'text') report(this.responseText);
-      });
-    }
-    return origOpen.apply(this, arguments);
-  };
-
-  // 在抖音页面主世界发起收藏夹的只读请求。安全 SDK 会为 window.fetch 自动添加
-  // 当前会话所需的动态签名；扩展从不读取、缓存或传递这些签名与登录 Cookie。
   function compactVideo(item) {
     const video = item.video || {};
     return {
@@ -87,52 +87,89 @@
     };
   }
 
+  async function fetchCollections(request) {
+    const cursor = String(request.cursor);
+    if (!/^\d{1,20}$/.test(cursor)) throw new Error('分页游标无效');
+    const isFolders = request.kind === 'folders';
+    if (!isFolders && request.kind !== 'videos') throw new Error('请求类型无效');
+    const params = new URLSearchParams({
+      aid: '6383', device_platform: 'webapp', cursor, count: '10',
+    });
+    if (!isFolders) {
+      if (!/^\d{10,20}$/.test(String(request.folderId))) throw new Error('收藏夹 ID 无效');
+      params.set('collects_id', String(request.folderId));
+    }
+    const path = isFolders ? COLLECTS_PATH : COLLECTS_VIDEO_PATH;
+    const json = await fetchSignedJson(path, params);
+    const needLogin = failIfNotOk(json);
+    if (needLogin) return needLogin;
+    const list = isFolders ? json.collects_list : json.aweme_list;
+    if (list != null && !Array.isArray(list)) throw new Error('抖音接口列表格式不正确');
+    return {
+      items: isFolders
+        ? (list || []).map((folder) => ({
+          id: String(folder.collects_id_str || ''),
+          name: folder.collects_name || '',
+          count: Number(folder.total_number) || 0,
+        }))
+        : (list || []).map(compactVideo),
+      cursor: json.cursor,
+      has_more: Boolean(json.has_more),
+      total_number: Number(json.total_number),
+    };
+  }
+
+  async function fetchDetail(awemeId) {
+    if (!/^\d{1,20}$/.test(awemeId)) throw new Error('作品 ID 无效');
+
+    // 只读收藏夹接口用于确认登录态；与详情请求并行发出，不影响解析速度。
+    const probeParams = new URLSearchParams({
+      aid: '6383', device_platform: 'webapp', cursor: '0', count: '10',
+    });
+    const params = new URLSearchParams({
+      aweme_id: awemeId, aid: '6383', device_platform: 'webapp',
+    });
+    const probePromise = fetchSignedJson(COLLECTS_PATH, probeParams);
+    const detailPromise = fetchSignedJson(DETAIL_PATH, params);
+    detailPromise.catch(() => {});
+
+    const probeJson = await probePromise;
+    const needLogin = failIfNotOk(probeJson);
+    if (needLogin) return needLogin;
+
+    const json = await detailPromise;
+    const detailLogin = failIfNotOk(json);
+    if (detailLogin) return detailLogin;
+    const detail = pickDetail(json);
+    if (!detail) throw new Error('作品不存在、已删除或暂时无法访问');
+    return { detail };
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const request = event.data;
-    if (request?.source !== 'douyin-dl-bridge' || request.type !== 'DOUYIN_COLLECTION_FETCH') return;
+    if (request?.source !== 'douyin-dl-bridge') return;
     if (typeof request.requestId !== 'string' || request.requestId.length > 100) return;
 
-    (async () => {
-      const cursor = String(request.cursor);
-      if (!/^\d{1,20}$/.test(cursor)) throw new Error('分页游标无效');
-      const isFolders = request.kind === 'folders';
-      if (!isFolders && request.kind !== 'videos') throw new Error('请求类型无效');
-      const params = new URLSearchParams({
-        aid: '6383', device_platform: 'webapp', cursor, count: '10',
+    if (request.type === 'DOUYIN_DETAIL_FETCH') {
+      fetchDetail(String(request.awemeId))
+        .then((data) => {
+          window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_DETAIL_RESULT', requestId: request.requestId, data }, '*');
+        })
+        .catch((error) => {
+          window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_DETAIL_RESULT', requestId: request.requestId, error: error.message || String(error), retryable: Boolean(error.retryable) }, '*');
+        });
+      return;
+    }
+
+    if (request.type !== 'DOUYIN_COLLECTION_FETCH') return;
+
+    fetchCollections(request)
+      .then((data) => {
+        window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_COLLECTION_RESULT', requestId: request.requestId, data }, '*');
+      })
+      .catch((error) => {
+        window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_COLLECTION_RESULT', requestId: request.requestId, error: error.message || String(error), retryable: Boolean(error.retryable) }, '*');
       });
-      if (!isFolders) {
-        if (!/^\d{10,20}$/.test(String(request.folderId))) throw new Error('收藏夹 ID 无效');
-        params.set('collects_id', String(request.folderId));
-      }
-      const path = isFolders ? '/aweme/v1/web/collects/list/' : '/aweme/v1/web/collects/video/list/';
-      const response = await window.fetch(`${path}?${params}`, { credentials: 'include' });
-      if (!response.ok) throw new Error(`抖音接口 HTTP ${response.status}`);
-      const json = await response.json();
-      if (json.status_code === 8) {
-        return { loginRequired: true, error: '抖音帐号未登录，请先登录后重试' };
-      }
-      if (json.status_code !== 0) {
-        throw new Error(json.status_msg || `抖音接口返回 ${json.status_code}`);
-      }
-      const list = isFolders ? json.collects_list : json.aweme_list;
-      if (list != null && !Array.isArray(list)) throw new Error('抖音接口列表格式不正确');
-      return {
-        items: isFolders
-          ? (list || []).map((folder) => ({
-            id: String(folder.collects_id_str || ''),
-            name: folder.collects_name || '',
-            count: Number(folder.total_number) || 0,
-          }))
-          : (list || []).map(compactVideo),
-        cursor: json.cursor,
-        has_more: Boolean(json.has_more),
-        total_number: Number(json.total_number),
-      };
-    })().then((data) => {
-      window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_COLLECTION_RESULT', requestId: request.requestId, data }, '*');
-    }).catch((error) => {
-      window.postMessage({ source: 'douyin-dl-hook', type: 'DOUYIN_COLLECTION_RESULT', requestId: request.requestId, error: error.message || String(error) }, '*');
-    });
   });
 })();

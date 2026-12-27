@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "抖音视频下载助手",
   "author": "duzhenxun",
-  "version": "2026.9.8",
-  "description": "抖音视频下载，支持收藏夹视频和图文无水印图片批量下载、目录去重、在线预览及历史记录",
+  "version": "2026.12.25",
+  "description": "抖音视频下载，复用已登录抖音页面极速解析全部清晰度，支持收藏夹视频和图文无水印图片批量下载、目录去重、在线预览及历史记录",
   "permissions": [
     "storage",
     "clipboardRead",

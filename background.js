@@ -1,14 +1,10 @@
-// 后台服务：负责在后台标签页中打开抖音页面，并接收内容脚本截获的视频详情数据。
+// 后台服务：复用或打开抖音页面，通过内容脚本在页面主世界中发起带签名的接口请求。
 //
 // 背景：2025 年后抖音分享页（iesdouyin.com/share/video/…）不再在 HTML 中内嵌视频数据，
 // 所有数据都改为由页面 JS 通过带签名（a_bogus / msToken 等）的接口拉取。
-// 直接请求接口会返回空响应，因此这里让抖音自己的页面去发请求，我们只负责截获结果。
+// 直接请求接口会返回空响应，因此让抖音自己的页面去发请求，我们只负责读取结果。
 
 importScripts('collections-core.js');
-
-const PARSE_TIMEOUT_MS = 30000;
-// tabId -> { resolve, reject, timer }
-const pending = new Map();
 
 function extractAweme(url) {
   const m =
@@ -31,31 +27,6 @@ async function resolvePageUrl(shareUrl) {
     console.warn('短链解析失败，改由标签页自行跳转:', e);
   }
   return shareUrl;
-}
-
-function finish(tabId, data, error) {
-  const p = pending.get(tabId);
-  if (!p) return;
-  pending.delete(tabId);
-  clearTimeout(p.timer);
-  chrome.tabs.remove(tabId).catch(() => {});
-  if (error) p.reject(error);
-  else p.resolve(data);
-}
-
-function captureInTab(pageUrl) {
-  return new Promise((resolve, reject) => {
-    chrome.tabs.create({ url: pageUrl, active: false }).then((tab) => {
-      const timer = setTimeout(() => {
-        finish(
-          tab.id,
-          null,
-          new Error('解析超时：抖音页面未返回视频数据。请在浏览器中打开 douyin.com 完成验证码或登录后重试')
-        );
-      }, PARSE_TIMEOUT_MS);
-      pending.set(tab.id, { resolve, reject, timer });
-    }, reject);
-  });
 }
 
 // 把抖音接口的 aweme_detail 转成 popup 原来使用的数据结构，历史记录与展示代码无需改动
@@ -216,6 +187,97 @@ async function withDouyinPage(work) {
   }
 }
 
+async function findReusableDouyinTabs() {
+  const tabs = await chrome.tabs.query({ url: 'https://www.douyin.com/*' });
+  return tabs
+    .filter((tab) => !tab.discarded)
+    .sort((a, b) => {
+      const selfFirst = (tab) => (tab.url?.includes('/user/self') ? 1 : 0);
+      return selfFirst(b) - selfFirst(a) || (b.lastAccessed || 0) - (a.lastAccessed || 0);
+    });
+}
+
+// 等待内容脚本就绪且页面进入可执行脚本的状态即可，不依赖所有资源加载完成。
+async function waitForTabReady(tabId) {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    try {
+      const state = await chrome.tabs.sendMessage(tabId, { type: 'DOUYIN_PAGE_STATE' });
+      if (state?.readyState === 'interactive' || state?.readyState === 'complete') return;
+    } catch (_) {
+      /* 内容脚本尚未注入，继续等待 */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('抖音页面加载超时，请稍后重试');
+}
+
+// 保留由扩展打开的抖音页面，后续解析直接复用，避免每次重新加载整个页面。
+async function openDouyinPageTab(pageUrl) {
+  const tab = await chrome.tabs.create({ url: pageUrl, active: false });
+  await waitForTabReady(tab.id);
+  return tab;
+}
+
+async function requestDetailFromTab(tab, awemeId) {
+  let result;
+  try {
+    result = await chrome.tabs.sendMessage(tab.id, { type: 'DOUYIN_DETAIL_FETCH', awemeId: String(awemeId) });
+  } catch (error) {
+    return null;
+  }
+  if (!result) return null;
+  if (result.data?.loginRequired) {
+    const error = new Error(result.error || '抖音帐号未登录，请先登录后重试');
+    error.loginRequired = true;
+    throw error;
+  }
+  if (!result.ok) {
+    const error = new Error(result.error || '抖音页面未返回视频数据');
+    error.retryable = Boolean(result.retryable);
+    throw error;
+  }
+  if (!result.data?.detail) throw new Error('抖音页面未返回视频数据');
+  return result.data.detail;
+}
+
+// 新打开的抖音页面可能还在初始化，签名接口短暂返回 403/空响应或桥接尚未就绪时重试。
+async function requestDetailWithRetry(tab, awemeId, timeoutMs = 30000, retryUnavailable = false) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let detail = null;
+    try {
+      detail = await requestDetailFromTab(tab, awemeId);
+    } catch (error) {
+      if (!error.retryable || Date.now() >= deadline) throw error;
+    }
+    if (detail) return detail;
+    if (!retryUnavailable) return null;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+}
+
+async function parseShareUrl(url) {
+  const pageUrl = await resolvePageUrl(url);
+  const info = extractAweme(pageUrl) || extractAweme(url);
+  if (!info) throw new Error('未找到有效的抖音作品链接');
+
+  const tabs = await findReusableDouyinTabs();
+  let detail = null;
+  for (const tab of tabs) {
+    detail = await requestDetailWithRetry(tab, info.id);
+    if (detail) break;
+  }
+  if (!detail) {
+    // 未打开抖音页面，或旧页面尚未注入新版桥接脚本：打开一次抖音页面并保留复用。
+    const tab = await openDouyinPageTab(pageUrl);
+    detail = await requestDetailWithRetry(tab, info.id, 30000, true);
+  }
+  if (!detail) throw new Error('抖音页面未就绪，请刷新抖音页面后重试');
+  return normalize(detail);
+}
+
 async function loadCollection(kind, folderId, requestId) {
   return withDouyinPage(async (requestPage) => {
     const result = await CollectionsCore.collectPages(
@@ -276,11 +338,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'PARSE_DOUYIN') {
     (async () => {
       try {
-        const pageUrl = await resolvePageUrl(msg.url);
-        const detail = await captureInTab(pageUrl);
-        sendResponse({ ok: true, data: normalize(detail) });
+        const data = await parseShareUrl(msg.url);
+        sendResponse({ ok: true, data });
       } catch (e) {
-        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+        sendResponse({
+          ok: false,
+          error: e && e.message ? e.message : String(e),
+          loginRequired: Boolean(e && e.loginRequired),
+        });
       }
     })();
     return true; // 异步响应
@@ -301,12 +366,4 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })();
     return true;
   }
-
-  if (msg.type === 'DOUYIN_DETAIL_CAPTURED' && sender.tab && pending.has(sender.tab.id)) {
-    finish(sender.tab.id, msg.detail, null);
-  }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (pending.has(tabId)) finish(tabId, null, new Error('解析页面被关闭'));
 });

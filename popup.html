@@ -114,6 +114,25 @@
       display: none;
       margin-top: 8px;
     }
+    .login-prompt {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border: 1px solid #ffd591;
+      border-radius: 4px;
+      background: #fff7e6;
+      color: #ad4e00;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .login-prompt button {
+      flex-shrink: 0;
+      height: 30px;
+      padding: 4px 12px;
+      white-space: nowrap;
+    }
     .history-btn {
         padding: 8px 16px;
       background: #ff4d4f;
@@ -376,6 +395,10 @@
     </div>
     
     <div id="errorMsg" class="error-message"></div>
+    <div id="loginPrompt" class="login-prompt">
+      <span>请在抖音页面完成登录，然后返回本页重新点击「去水印」。</span>
+      <button type="button" id="openDouyinLogin">前往抖音登录</button>
+    </div>
 
     <div id="videoInfo" class="video-info">
       <div class="author-info">

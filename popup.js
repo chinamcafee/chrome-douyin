@@ -212,6 +212,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const pasteBtn = document.getElementById('pasteButton');
   const videoInfo = document.getElementById('videoInfo');
   const errorMsg = document.getElementById('errorMsg');
+  const loginPrompt = document.getElementById('loginPrompt');
+  const openDouyinLogin = document.getElementById('openDouyinLogin');
   const authorAvatar = document.getElementById('authorAvatar');
   const authorName = document.getElementById('authorName');
   const authorSignature = document.getElementById('authorSignature');
@@ -597,11 +599,27 @@ document.addEventListener('DOMContentLoaded', () => {
     pasteBtn.addEventListener('click', handlePaste);
   }
 
+  async function openDouyinLoginPage() {
+    const tabs = await chrome.tabs.query({ url: 'https://www.douyin.com/*' });
+    const tab = tabs.find((item) => item.status === 'complete') || tabs[0];
+    if (tab) {
+      await chrome.tabs.update(tab.id, { active: true });
+      if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    } else {
+      await chrome.tabs.create({ url: 'https://www.douyin.com/' });
+    }
+  }
+
+  openDouyinLogin.addEventListener('click', () => {
+    openDouyinLoginPage().catch((error) => console.warn('打开抖音登录页失败:', error));
+  });
+
   // 解析视频
   async function parseVideo(shareText) {
     loadingEl.style.display = 'block';
     videoInfo.style.display = 'none';
     errorMsg.style.display = 'none';
+    loginPrompt.style.display = 'none';
 
     try {
       const douyinUrl = extractDouyinUrl(shareText);
@@ -609,14 +627,16 @@ document.addEventListener('DOMContentLoaded', () => {
         throw new Error('未找到有效的抖音链接');
       }
 
-      // 由后台在隐藏标签页中打开抖音页面，截获页面自身发出的带签名接口数据
-      loadingEl.querySelector('div:last-child').textContent = '正在通过抖音页面获取视频信息（约 5-15 秒）...';
+      // 后台优先复用已登录的抖音页面，由页面自身发起带签名的详情请求
+      loadingEl.querySelector('div:last-child').textContent = '正在通过抖音页面获取视频信息...';
       const resp = await chrome.runtime.sendMessage({ type: 'PARSE_DOUYIN', url: douyinUrl });
       if (!resp) {
         throw new Error('后台服务无响应，请在扩展管理页重新加载扩展后重试');
       }
       if (!resp.ok) {
-        throw new Error(resp.error || '解析失败');
+        const error = new Error(resp.error || '解析失败');
+        error.loginRequired = Boolean(resp.loginRequired);
+        throw error;
       }
 
       // 显示视频信息
@@ -635,8 +655,10 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       loadingEl.style.display = 'none';
       errorMsg.textContent = error.message;
+      errorMsg.style.color = '#ff4d4f';
       errorMsg.style.display = 'block';
       videoInfo.style.display = 'none';
+      loginPrompt.style.display = error.loginRequired ? 'flex' : 'none';
     }
   }
 
